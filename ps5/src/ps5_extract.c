@@ -44,7 +44,7 @@ typedef struct { uint64_t offset, size; } Range;
 typedef struct {
     hactool_ctx_t tools[2];
     nca_ctx_t ncas[2];
-    FILE *input[2], *copy[2], *output;
+    FILE *input[2], *program[2], *output;
     unsigned char *buffer;
     aes_ctx_t *header_aes;
     sha_ctx_t *hash;
@@ -80,6 +80,18 @@ static bool read_at(FILE *file, uint64_t offset, void *data, size_t size) {
 static bool write_all(FILE *file, const void *data, size_t size) {
     for (size_t done = 0; done < size;) {
         ssize_t count = write(fileno(file), (const unsigned char *)data + done, size - done);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        done += (size_t)count;
+    }
+    return true;
+}
+
+static bool write_at(FILE *file, uint64_t offset, const void *data, size_t size) {
+    if (offset > INT64_MAX || size > INT64_MAX - offset) return false;
+    for (size_t done = 0; done < size;) {
+        ssize_t count = pwrite(fileno(file), (const unsigned char *)data + done,
+            size - done, (off_t)(offset + done));
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) return false;
         done += (size_t)count;
@@ -241,39 +253,79 @@ static bool close_output(Job *j) {
     return ok || fail(j, "COULD NOT FINISH WRITING GAME DATA");
 }
 
-static bool copy_program(Job *j, unsigned which, Range program) {
+static bool open_program(Job *j, unsigned which, Range program) {
     char path[1200];
-    snprintf(path, sizeof path, "%s/%s.nca", j->stage, which ? "update" : "base");
-    j->output = fopen(path, "wb");
-    if (!j->output) return fail(j, "COULD NOT CREATE STAGING FILE");
-    uint64_t done = 0;
-    while (done < program.size) {
-        size_t count = program.size - done > BLOCK ? BLOCK : (size_t)(program.size - done);
-        if (!read_at(j->input[which], program.offset + done, j->buffer, count) ||
-            !write_all(j->output, j->buffer, count)) return fail(j, "COPY FAILED - CHECK FREE SPACE AND INPUT FILES");
-        done += count;
-        report(j, .02f + which * .14f + .14f * (float)((double)done / program.size), "READING GAME FILES");
-    }
-    if (!close_output(j)) return false;
-    j->copy[which] = fopen(path, "rb");
-    return j->copy[which] != NULL || fail(j, "COULD NOT OPEN STAGED GAME DATA");
+    snprintf(path, sizeof path, "%s/input/%s", j->base, which ? "update.nsp" : "game.xci");
+    j->program[which] = fopen(path, "rb");
+    j->ncas[which].container_offset = program.offset;
+    report(j, .01f, "READING GAME FILES");
+    return j->program[which] != NULL || fail(j, "COULD NOT OPEN GAME DATA");
 }
 
 static bool extract_range(Job *j, nca_section_ctx_t *section, uint64_t offset, uint64_t size,
                           const char *name, const char *expected, float start, float length) {
     char path[1200];
     snprintf(path, sizeof path, "%s/%s", j->stage, name);
-    j->output = fopen(path, "wb");
+    bool resume = !strcmp(name, "romfs/romfs.bin");
+    j->output = resume ? fopen(path, "r+b") : NULL;
+    uint64_t prefix = j->output ? file_size(j->output) : 0;
+    if (prefix > size) { fclose(j->output); j->output = NULL; prefix = 0; }
+    if (!j->output) j->output = fopen(path, "w+b");
     if (!j->output) return fail(j, "COULD NOT CREATE PREPARED FILE");
+    /* Set the final logical extent once; repeated small growth can force
+     * expensive metadata work on the console filesystem. Existing bytes are
+     * preserved, and the newly exposed tail is still decrypted and verified. */
+    if (resume) {
+        int extent_rc = ftruncate(fileno(j->output), (off_t)size);
+#ifdef AC_PS5_LAUNCHER_TEST_CONTROL
+        ps5_log("[PREPARE-PROFILE] Final output extent result=%d", extent_rc);
+#else
+        (void)extent_rc;
+#endif
+    }
+#ifdef AC_PS5_LAUNCHER_TEST_CONTROL
+    double reading = 0, writing = 0, hashing = 0, checking = 0;
+    if (size > BLOCK) ps5_log("[PREPARE-PROFILE] %s flags=%#x reusable-prefix=%llu MiB",
+        name, fcntl(fileno(j->output), F_GETFL), (unsigned long long)(prefix / BLOCK));
+#endif
     j->hash = new_sha_ctx(HASH_TYPE_SHA256, 0);
     for (uint64_t done = 0; done < size;) {
         size_t count = size - done > BLOCK ? BLOCK : (size_t)(size - done);
+#ifdef AC_PS5_LAUNCHER_TEST_CONTROL
+        double before = profile_time();
+#endif
         nca_section_fseek(section, offset + done);
-        if (nca_section_fread(section, j->buffer, count) != count ||
-            !write_all(j->output, j->buffer, count)) return fail(j, "EXTRACTION FAILED - CHECK FREE SPACE");
+        if (nca_section_fread(section, j->buffer, count) != count)
+            return fail(j, "COULD NOT READ GAME DATA");
+#ifdef AC_PS5_LAUNCHER_TEST_CONTROL
+        double after_read = profile_time(); reading += after_read - before;
+#endif
+        /* Existing bytes are retained only after comparing them with a fresh
+         * decryption of the supplied archives. The final release hash still
+         * covers every byte, including this verified prefix. */
+        bool same = done < prefix && count <= prefix - done &&
+            read_at(j->output, done, j->buffer + BLOCK, count) &&
+            !memcmp(j->buffer, j->buffer + BLOCK, count);
+#ifdef AC_PS5_LAUNCHER_TEST_CONTROL
+        double after_check = profile_time(); checking += after_check - after_read;
+#endif
+        if (!same && !write_at(j->output, done, j->buffer, count))
+            return fail(j, "EXTRACTION FAILED - CHECK FREE SPACE");
+#ifdef AC_PS5_LAUNCHER_TEST_CONTROL
+        double after_write = profile_time(); writing += after_write - after_check;
+#endif
         sha_update(j->hash, j->buffer, count);
+#ifdef AC_PS5_LAUNCHER_TEST_CONTROL
+        hashing += profile_time() - after_write;
+#endif
         done += count;
-        report(j, start + length * (float)((double)done / size), "PREPARING AND VERIFYING GAME");
+        report(j, start + length * (float)((double)done / size), done <= prefix ?
+            "VERIFYING PREVIOUS PROGRESS" : "PREPARING AND VERIFYING GAME");
+#ifdef AC_PS5_LAUNCHER_TEST_CONTROL
+        if (size > BLOCK && done % (256 * BLOCK) == 0)
+            ps5_log("[PREPARE-PROFILE] %llu MiB read/decrypt=%.3fs check=%.3fs write=%.3fs hash=%.3fs",
+                (unsigned long long)(done / BLOCK), reading, checking, writing, hashing);
+#endif
     }
     unsigned char digest[32], target[32];
     sha_get_hash(j->hash, digest);
@@ -287,12 +339,13 @@ static bool extract_range(Job *j, nca_section_ctx_t *section, uint64_t offset, u
 static bool extract_contents(Job *j) {
     j->tools[1].settings = j->tools[0].settings;
     for (unsigned i = 0; i < 2; ++i) {
-        j->ncas[i].file = j->copy[i];
+        j->ncas[i].file = j->program[i];
         j->ncas[i].tool_ctx = &j->tools[i];
+        j->tools[i].file = j->program[i];
         j->tools[i].settings.suppress_keydata_output = 1;
         j->tools[i].settings.skip_key_warnings = 1;
     }
-    j->tools[1].base_file = j->copy[0];
+    j->tools[1].base_file = j->program[0];
     j->tools[1].base_file_type = BASEFILE_NCA;
     j->tools[1].base_nca_ctx = &j->ncas[0];
     nca_process(&j->ncas[0]);
@@ -325,14 +378,14 @@ static bool extract_contents(Job *j) {
                 entry->size > exefs->pfs0_ctx.superblock->pfs0_size - offset) return fail(j, "EXEFS FILE OUT OF BOUNDS");
             char path[80]; snprintf(path, sizeof path, "exefs/%s", names[n]);
             if (!extract_range(j, exefs, exefs->pfs0_ctx.superblock->pfs0_offset + offset,
-                    entry->size, path, hashes[n], .30f + n * .025f, .025f)) return false;
+                    entry->size, path, hashes[n], .02f + n * .02f, .02f)) return false;
             found = true;
             break;
         }
         if (!found) return fail(j, "MISSING REQUIRED EXEFS MODULE");
     }
     return extract_range(j, romfs, romfs->bktr_ctx.romfs_offset, ROMFS_SIZE,
-        "romfs/romfs.bin", ROMFS_HASH, .4f, .59f);
+        "romfs/romfs.bin", ROMFS_HASH, .1f, .89f);
 }
 
 static bool copy_index(Job *j) {
@@ -447,7 +500,6 @@ static bool sync_directory(const char *path) {
 
 static bool run(Job *j) {
     char path[1200];
-    clean_stage(j);
     snprintf(path, sizeof path, "%s/input/exefs/main", j->base);
     struct stat st;
     bool prepared = stat(path, &st) == 0;
@@ -464,8 +516,12 @@ static bool run(Job *j) {
     prepared |= j->resuming;
     Range programs[2] = {{0}};
     if (!prepared && (!load_keys(j) || !find_program(j, 0, &programs[0]) || !find_program(j, 1, &programs[1]))) return false;
+    uint64_t reusable = 0;
+    snprintf(path, sizeof path, "%s/data/.prepare/romfs/romfs.bin", j->base);
+    if (!prepared && stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size > 0 && (uint64_t)st.st_size <= ROMFS_SIZE) reusable = (uint64_t)st.st_size;
     struct statvfs space;
-    if (statvfs(j->base, &space) || programs[0].size + programs[1].size + (prepared ? 0 : ROMFS_SIZE) + BLOCK * 64 >
+    if (statvfs(j->base, &space) || (prepared ? 0 : ROMFS_SIZE - reusable) + BLOCK * 64 >
         (uint64_t)space.f_bavail * space.f_frsize) return fail(j, "NOT ENOUGH FREE SPACE TO PREPARE GAME");
     snprintf(j->stage, sizeof j->stage, "%s/data/.prepare", j->base);
     snprintf(path, sizeof path, "%s/data", j->base); mkdir(path, 0777);
@@ -474,7 +530,7 @@ static bool run(Job *j) {
     snprintf(path, sizeof path, "%s/romfs", j->stage); mkdir(path, 0777);
     if (prepared) {
         if (!import_prepared(j)) return false;
-    } else if (!copy_program(j, 0, programs[0]) || !copy_program(j, 1, programs[1]) ||
+    } else if (!open_program(j, 0, programs[0]) || !open_program(j, 1, programs[1]) ||
         !extract_contents(j) || !copy_index(j)) return false;
     /* All content is verified before publishing. A durable marker prevents
      * a power loss during these renames from exposing a partial installation. */
@@ -527,7 +583,7 @@ bool ps5_extract_game(const char *base, Ps5ExtractProgress progress, void *user,
     if (j->hash) free_sha_ctx(j->hash);
     for (unsigned i = 0; i < 2; ++i) {
         nca_free_section_contexts(&j->ncas[i]);
-        if (j->copy[i]) fclose(j->copy[i]);
+        if (j->program[i]) fclose(j->program[i]);
         if (j->input[i]) fclose(j->input[i]);
     }
     clean_stage(j);

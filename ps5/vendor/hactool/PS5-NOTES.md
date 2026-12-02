@@ -13,3 +13,10 @@ check: exact SHA-256 hashes of main/sdk/rtld, RomFS and its index select the bui
 The library cleanup frees PFS0 headers and unrecognized NPDM buffers as well as
 recognized ExeFS metadata; the command-line program previously relied on process
 exit to reclaim those allocations.
+
+The PS5 reader opens each selected Program NCA as a bounded range of the original
+XCI/NSP instead of making a second copy. Section reads use positioned I/O with
+separate cursors, while AES counters and section offsets remain relative to the
+NCA. Host checks exercise plain and AES-CTR reads at nonzero container offsets,
+unaligned and consecutive reads, and end-of-range handling with another entry's
+bytes immediately after the NCA.

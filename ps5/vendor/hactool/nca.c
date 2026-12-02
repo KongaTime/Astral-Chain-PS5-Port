@@ -1,4 +1,6 @@
 #include <stdlib.h>
+#include <errno.h>
+#include <unistd.h>
 #include "nca.h"
 #include "aes.h"
 #include "pki.h"
@@ -11,6 +13,37 @@
 /* Initialize the context. */
 void nca_init(nca_ctx_t *ctx) {
     memset(ctx, 0, sizeof(*ctx));
+}
+
+/* Read bounded NCA streams without copying them out of their containers or
+ * relying on the console libc's small buffered stdio reads. Cipher counters
+ * and all section offsets remain relative to the NCA, not the container. */
+static size_t nca_container_read(FILE *file, uint64_t offset, void *buffer, size_t count) {
+    if (offset > INT64_MAX || count > INT64_MAX - offset) return 0;
+    size_t done = 0;
+    while (done < count) {
+        ssize_t bytes = pread(fileno(file), (char *)buffer + done, count - done, (off_t)(offset + done));
+        if (bytes < 0 && errno == EINTR) continue;
+        if (bytes <= 0) break;
+        done += (size_t)bytes;
+    }
+    return done;
+}
+
+static void nca_file_seek(nca_section_ctx_t *ctx, uint64_t offset) {
+    ctx->file_position = offset;
+}
+
+static size_t nca_file_read(nca_section_ctx_t *ctx, void *buffer, size_t count) {
+    if (ctx->file_position > UINT64_MAX - ctx->container_offset) return 0;
+    if (ctx->container_size) {
+        if (ctx->file_position >= ctx->container_size) return 0;
+        uint64_t remaining = ctx->container_size - ctx->file_position;
+        if (count > remaining) count = (size_t)remaining;
+    }
+    size_t bytes = nca_container_read(ctx->file, ctx->container_offset + ctx->file_position, buffer, count);
+    ctx->file_position += bytes;
+    return bytes;
 }
 
 /* Updates the CTR for an offset. */
@@ -38,15 +71,15 @@ static void nca_update_bktr_ctr(unsigned char *ctr, uint32_t ctr_val, uint64_t o
 /* Seek to an offset within a section. */
 void nca_section_fseek(nca_section_ctx_t *ctx, uint64_t offset) {
     if (ctx->is_decrypted) {
-        fseeko64(ctx->file, (ctx->offset + offset), SEEK_SET);
+        nca_file_seek(ctx, (ctx->offset + offset));
         ctx->cur_seek = (ctx->offset + offset);
     } else if (ctx->crypt_type == CRYPT_XTS) {
-        fseeko64(ctx->file, (ctx->offset + offset) & ~ctx->sector_mask, SEEK_SET);
+        nca_file_seek(ctx, (ctx->offset + offset) & ~ctx->sector_mask);
         ctx->cur_seek = (ctx->offset + offset) & ~ctx->sector_mask;
         ctx->sector_num = offset / ctx->sector_size;
         ctx->sector_ofs = offset & ctx->sector_mask;
     } else if (ctx->crypt_type == CRYPT_NCA0) {
-        fseeko64(ctx->file, (ctx->offset + offset) & ~ctx->sector_mask, SEEK_SET);
+        nca_file_seek(ctx, (ctx->offset + offset) & ~ctx->sector_mask);
         ctx->cur_seek = ((ctx->offset + offset - 0x400ULL) & ~ctx->sector_mask) + 0x400ULL;
         ctx->sector_num = (ctx->offset + offset - 0x400ULL) / ctx->sector_size;
         ctx->sector_ofs = (ctx->offset + offset - 0x400ULL) & ctx->sector_mask;
@@ -67,7 +100,7 @@ void nca_section_fseek(nca_section_ctx_t *ctx, uint64_t offset) {
             }
         }
     } else if (ctx->crypt_type != CRYPT_NONE) { /* CTR, and BKTR until subsections are read. */
-        fseeko64(ctx->file, (ctx->offset + offset) & ~0xF, SEEK_SET);
+        nca_file_seek(ctx, (ctx->offset + offset) & ~0xF);
         ctx->cur_seek = (ctx->offset + offset) & ~0xF;
         nca_update_ctr(ctx->ctr, ctx->offset + offset);
         ctx->sector_ofs = offset & 0xF;
@@ -76,25 +109,24 @@ void nca_section_fseek(nca_section_ctx_t *ctx, uint64_t offset) {
 
 static size_t nca_bktr_section_physical_fread(nca_section_ctx_t *ctx, void *buffer, size_t count) {
     size_t read = 0; /* XXX */
-    size_t size = 1;
     char block_buf[0x10];
 
     if (ctx->is_decrypted) {
-        fseeko64(ctx->file, (ctx->offset + ctx->bktr_ctx.bktr_seek), SEEK_SET);
-        read = fread(buffer, size, count, ctx->file);
+        nca_file_seek(ctx, (ctx->offset + ctx->bktr_ctx.bktr_seek));
+        read = nca_file_read(ctx, buffer, count);
         nca_section_fseek(ctx, ctx->bktr_ctx.virtual_seek + read);
         return read;
     }
 
     bktr_subsection_entry_t *subsec = bktr_get_subsection(ctx->bktr_ctx.subsection_block, ctx->bktr_ctx.bktr_seek);
     nca_update_bktr_ctr(ctx->ctr, subsec->ctr_val, ctx->bktr_ctx.bktr_seek + ctx->offset);
-    fseeko64(ctx->file, (ctx->offset + ctx->bktr_ctx.bktr_seek) & ~0xF, SEEK_SET);
+    nca_file_seek(ctx, (ctx->offset + ctx->bktr_ctx.bktr_seek) & ~0xF);
     uint32_t block_ofs;
     bktr_subsection_entry_t *next_subsec = subsec + 1;
     if (ctx->bktr_ctx.bktr_seek + count <= next_subsec->offset) {
         /* Easy path, reading *only* within the subsection. */
         if ((block_ofs = ctx->bktr_ctx.bktr_seek & 0xF) != 0) {
-            if ((read = fread(block_buf, 1, 0x10, ctx->file)) != 0x10) {
+            if ((read = nca_file_read(ctx, block_buf, 0x10)) != 0x10) {
                 return 0;
             }
             aes_setiv(ctx->aes, ctx->ctr, 0x10);
@@ -109,7 +141,7 @@ static size_t nca_bktr_section_physical_fread(nca_section_ctx_t *ctx, void *buff
             nca_section_fseek(ctx, ctx->bktr_ctx.virtual_seek - block_ofs + 0x10);
             return read_in_block + nca_section_fread(ctx, (char *)buffer + read_in_block, count - read_in_block);
         }
-        if ((read = fread(buffer, 1, count, ctx->file)) != count) {
+        if ((read = nca_file_read(ctx, buffer, count)) != count) {
                 return 0;
         }
         aes_setiv(ctx->aes, ctx->ctr, 16);
@@ -132,17 +164,16 @@ static size_t nca_bktr_section_physical_fread(nca_section_ctx_t *ctx, void *buff
 
 size_t nca_section_fread(nca_section_ctx_t *ctx, void *buffer, size_t count) {
     size_t read = 0; /* XXX */
-    size_t size = 1;
     char block_buf[0x10];
 
     if (ctx->is_decrypted && ctx->type != BKTR) {
-        read = fread(buffer, size, count, ctx->file);
+        read = nca_file_read(ctx, buffer, count);
         return read;
     }
 
     if (ctx->crypt_type == CRYPT_XTS || ctx->crypt_type == CRYPT_NCA0) { /* AES-XTS requires special handling... */
         unsigned char *sector_buf = malloc(ctx->sector_size);
-        if ((read = fread(sector_buf, size, ctx->sector_size, ctx->file)) != ctx->sector_size) {
+        if ((read = nca_file_read(ctx, sector_buf, ctx->sector_size)) != ctx->sector_size) {
             free(sector_buf);
             return 0;
         }
@@ -155,7 +186,7 @@ size_t nca_section_fread(nca_section_ctx_t *ctx, void *buffer, size_t count) {
             ctx->sector_ofs = 0;
             if (remaining & ~ctx->sector_mask) { /* Read intermediate sectors. */
                 uint64_t addl;
-                if ((addl = fread((char *)buffer + ofs, size, (remaining & ~ctx->sector_mask), ctx->file)) != (remaining & ~ctx->sector_mask)) {
+                if ((addl = nca_file_read(ctx, (char *)buffer + ofs, (remaining & ~ctx->sector_mask))) != (remaining & ~ctx->sector_mask)) {
                     free(sector_buf);
                     return ofs;
                 }
@@ -167,7 +198,7 @@ size_t nca_section_fread(nca_section_ctx_t *ctx, void *buffer, size_t count) {
                 read += addl;
             }
             if (remaining) { /* Read last sector. */
-                if ((read = fread(sector_buf, size, ctx->sector_size, ctx->file)) != ctx->sector_size) {
+                if ((read = nca_file_read(ctx, sector_buf, ctx->sector_size)) != ctx->sector_size) {
                     free(sector_buf);
                     return ofs;
                 }
@@ -190,7 +221,7 @@ size_t nca_section_fread(nca_section_ctx_t *ctx, void *buffer, size_t count) {
         if (ctx->crypt_type == CRYPT_CTR || (ctx->crypt_type == CRYPT_BKTR && ctx->bktr_ctx.subsection_block == NULL))
         {
             if (ctx->sector_ofs) {
-                if ((read = fread(block_buf, 1, 0x10, ctx->file)) != 0x10) {
+                if ((read = nca_file_read(ctx, block_buf, 0x10)) != 0x10) {
                     return 0;
                 }
                 aes_setiv(ctx->aes, ctx->ctr, 0x10);
@@ -206,7 +237,7 @@ size_t nca_section_fread(nca_section_ctx_t *ctx, void *buffer, size_t count) {
                 nca_section_fseek(ctx, ctx->cur_seek - ctx->offset + 0x10);
                 return read_in_block + nca_section_fread(ctx, (char *)buffer + read_in_block, count - read_in_block);
             }
-            if ((read = fread(buffer, 1, count, ctx->file)) != count) {
+            if ((read = nca_file_read(ctx, buffer, count)) != count) {
                 return 0;
             }
             aes_setiv(ctx->aes, ctx->ctr, 16);
@@ -474,6 +505,8 @@ void nca_process(nca_ctx_t *ctx) {
             ctx->section_contexts[i].is_decrypted = ctx->is_decrypted;
             ctx->section_contexts[i].tool_ctx = ctx->tool_ctx;
             ctx->section_contexts[i].file = ctx->file;
+            ctx->section_contexts[i].container_offset = ctx->container_offset;
+            ctx->section_contexts[i].container_size = ctx->header.nca_size;
             ctx->section_contexts[i].section_num = i;
             ctx->section_contexts[i].offset = media_to_real(ctx->header.section_entries[i].media_start_offset);
             ctx->section_contexts[i].size = media_to_real(ctx->header.section_entries[i].media_end_offset) - ctx->section_contexts[i].offset;
@@ -584,9 +617,7 @@ void nca_process(nca_ctx_t *ctx) {
 
 /* Decrypt NCA header. */
 int nca_decrypt_header(nca_ctx_t *ctx) {
-    fseeko64(ctx->file, 0, SEEK_SET);
-    
-    size_t read_size = fread(&ctx->header, 1, 0xC00, ctx->file);
+    size_t read_size = nca_container_read(ctx->file, ctx->container_offset, &ctx->header, 0xC00);
     
     if (read_size != 0xC00 && read_size != 0xA00) {
         fprintf(stderr, "Failed to read NCA header!\n");

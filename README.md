@@ -23,7 +23,8 @@ DualSense controls, stereo audio and its own illustrated launcher.
 - **Stereo audio** through the PS5's AudioOut service.
 - **Title menu** with **Play**, **Settings** and **Exit** in the Astral Chain style.
 - **Prepare Game** before setup, with a small progress bar and game-file verification.
-  Importing an already extracted 1.0.1 dump has been tested on the console.
+  Extracted-data import and original-archive reading/verification have been
+  tested on the console.
 - **Shader caching** to reuse prepared shaders and pipelines between sessions.
 
 ## What you need
@@ -69,7 +70,7 @@ supported 1.0.1 build. On the same filesystem, it verifies the files before movi
 them into `data/`; otherwise it copies through staging. The matching RomFS index
 is packaged with the launcher. Your saves are kept separately in `profile/`.
 
-### Original game files — implemented, awaiting a full extraction test
+### Original game files
 
 ```text
 /data/homebrew/PPSA99430/
@@ -81,9 +82,14 @@ is packaged with the launcher. Your saves are kept separately in `profile/`.
 
 Use the base game XCI, the **1.0.1** update NSP and your own keys. The native
 extractor selects the Program NCAs, decrypts ExeFS and merges the updated RomFS.
-It compiles and passes container-selection checks, but extraction from the
-original archives has **not yet been tested end to end**. The extracted-data
-layout above is the verified setup path.
+The native XCI/NSP reader and full release-hash checks have been exercised on
+PS5. The latest validation resumed partial output with a PC-assisted transfer
+to avoid slow console writes; a cold, uninterrupted console-only extraction
+still needs completion testing. Game code and the merged RomFS are checked
+against the supported 1.0.1 release before installation.
+The reader works directly from the original archives, avoiding a temporary copy
+of the Program NCAs. Allow about **10 GiB of free space**, in addition to your
+input files, for the prepared data. The original inputs are retained.
 
 <p align="center">
   <img src="docs/images/prepare-game.png" alt="Prepare Game with its small progress bar" width="720">
@@ -137,9 +143,13 @@ preparation, and Exit have also been checked on hardware. The earlier
 trigger-related crash and the repeated texture-upload issue were fixed during
 bring-up.
 
+Original XCI/NSP reading and complete output verification have been tested on
+the console with a PC-assisted resume. For the fastest setup, use the already
+extracted layout above: the PS5 verifies and moves it without rewriting the
+complete RomFS. Interrupted native extraction can reuse matching output, but
+every retained byte is compared with a fresh decryption before installation.
 The complete campaign, every scene and 4K performance have not been verified.
-Original XCI/NSP preparation still needs its end-to-end test. This is an active
-homebrew port, with more testing ahead.
+This is an active homebrew port, with more testing ahead.
 
 ## Build and source
 

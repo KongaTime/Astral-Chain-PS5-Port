@@ -149,6 +149,9 @@ typedef struct {
     int is_present;
     enum nca_section_type type;
     FILE *file; /* Pointer to file. */
+    uint64_t container_offset; /* NCA start inside its XCI/NSP. */
+    uint64_t container_size; /* NCA extent, excluding other container entries. */
+    uint64_t file_position; /* Physical position relative to the NCA. */
     uint64_t offset;
     uint64_t size;
     uint32_t section_num;
@@ -175,6 +178,7 @@ typedef struct {
 
 typedef struct nca_ctx {
     FILE *file; /* File for this NCA. */
+    uint64_t container_offset;
     size_t file_size;
     unsigned char crypto_type;
     int has_rights_id;

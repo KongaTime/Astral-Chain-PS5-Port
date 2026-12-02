@@ -20,6 +20,7 @@ def check(files, expected):
         run = subprocess.run([executable, folder], capture_output=True, text=True)
         assert run.returncode == 1, run
         assert expected in run.stderr, run.stderr
+        assert "Invalid NCA header!" not in run.stderr, run.stderr
         assert "0123456789abcdef" not in run.stdout + run.stderr
         assert sentinel.read_bytes() == b"installed-game-must-survive"
         assert not (root / "data/.preparing").exists()
