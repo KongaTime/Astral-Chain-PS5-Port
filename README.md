@@ -8,6 +8,8 @@ Play **Astral Chain** on a homebrew-enabled PS5, from your own copy of the game.
 The port runs the game as native recompiled code with a PS5 Vulkan renderer,
 DualSense controls, stereo audio and its own illustrated launcher.
 
+**PS5 port by [KongaTime](https://github.com/KongaTime).**
+
 <p align="center">
   <img src="docs/images/launcher.png" alt="The Astral Chain Recomp launcher with Play, Settings and Exit" width="720">
 </p>
@@ -48,7 +50,7 @@ If the title already has prepared data under `data/exefs` and `data/romfs`, it
 opens directly to **Play**. Updates should retain your existing `profile` folder
 and `astralchain.ini` so your saves and settings carry over.
 
-### Already extracted game data — tested on PS5
+### Already extracted game data â€” tested on PS5
 
 ```text
 /data/homebrew/PPSA99430/
@@ -67,7 +69,7 @@ supported 1.0.1 build. On the same filesystem, it verifies the files before movi
 them into `data/`; otherwise it copies through staging. The matching RomFS index
 is packaged with the launcher. Your saves are kept separately in `profile/`.
 
-### Original game files — implemented, awaiting a full extraction test
+### Original game files â€” implemented, awaiting a full extraction test
 
 ```text
 /data/homebrew/PPSA99430/
@@ -146,9 +148,10 @@ patches, game preparation, shader resources and native title packaging.
 The [PS5 platform code](ps5/src), [upstream patches](patches) and
 [host checks](ps5/tests) are included here.
 
-## Credits
+## Contributors and credits
 
-- **KongaTime** for the PS5 port and console testing.
+- **[KongaTime](https://github.com/KongaTime)** â€” project owner, PS5 port developer
+  and contributor, and console testing. See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 - **captainj-sparrow and the Astral Chain PC Recomp contributors** for the
   [PC recompilation project](https://github.com/captainj-sparrow/astral-chain-pc-recomp).
 - **Cloudiny and the PS5 TotK Recomp contributors** for the working PS5 reference
