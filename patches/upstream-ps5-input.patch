@@ -1,0 +1,63 @@
+diff --git a/runtime/input.c b/runtime/input.c
+index 93a099c..ed75b97 100644
+--- a/runtime/input.c
++++ b/runtime/input.c
+@@ -537,6 +537,7 @@ static void binds_refresh(void) {
+ // deflection go through the same mapping and dead zone as a real pad. With AC_INPUT set to anything but "none" (which
+ // run_game.py sets) and AC_MENU_TEST it also shows that a pad resting past its dead zone still reaches the game after
+ // the menu closed: "3500,0,0,0" rests at 10.7 %, past the default 8 %.
++#ifndef AC_TARGET_PS5
+ static void test_pad_attach(void) {
+     static SDL_Joystick *joy;   // kept open: a virtual joystick's axes are set through an open handle
+     const char *e = cfg_get("AC_TEST_PAD");
+@@ -565,13 +566,17 @@ static void test_pad_attach(void) {
+     rt_log("input: test gamepad attached, sticks at %d,%d %d,%d", v[0], v[1], v[2], v[3]);
+ }
+ 
++#endif
++
+ static void start(void) {
+     binds_refresh();
+     const char *e = cfg_get("AC_INPUT");
+     if (e && !strcmp(e, "none")) { state = -1; rt_log("input: disabled (AC_INPUT=none)"); return; }
+     if (!SDL_Init(SDL_INIT_GAMEPAD)) { state = -1; rt_log("input: SDL gamepad init failed (%s), keyboard only", SDL_GetError()); }
+     else state = 1;
++#ifndef AC_TARGET_PS5
+     if (state == 1) test_pad_attach();
++#endif
+     if (state == 1) {
+         scan_pads();
+         if (!pad) rt_log("input: no gamepad (keyboard only until one is connected)");
+@@ -998,7 +1003,7 @@ int input_pad_kind(void) {
+ }
+ 
+ // *none_found: the scan ran and found no gamepad at all (not: a gamepad of another kind, or input switched off).
+-static int detect_pad_kind(int *none_found) {
++static int detect_pad_kind_locked(int *none_found) {
+     *none_found = 0;
+     const char *e = cfg_get("AC_INPUT");
+     if (e && !strcmp(e, "none")) return PAD_KIND_NONE;
+@@ -1020,6 +1025,13 @@ static int detect_pad_kind(int *none_found) {
+     return kind;
+ }
+ 
++static int detect_pad_kind(int *none_found) {
++    plat_mutex_lock(&lock);
++    int kind = detect_pad_kind_locked(none_found);
++    plat_mutex_unlock(&lock);
++    return kind;
++}
++
+ int input_detect_pad_kind(void) {
+     int none_found;
+     return detect_pad_kind(&none_found);
+@@ -1154,7 +1166,9 @@ static int sensors_ready(void) {
+     if (id == sensor_pad) return sensor_ok;
+     sensor_pad = id;
+     // Nothing drains the SDL event queue: no event per sample (the data still updates, SDL_SendJoystickSensor)
++#ifndef AC_TARGET_PS5
+     SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_SENSOR_UPDATE, false);
++#endif
+     sensor_ok =SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) &&
+                 SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true) &&
+                 SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true);

@@ -1,0 +1,83 @@
+diff --git a/runtime/vk.h b/runtime/vk.h
+index af70305..4d148d7 100644
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -552,7 +552,7 @@ uint64_t vk_sync_reserve(void);            // asynchronous replay: the value the
+ int vk_sync_fence_wait(uint64_t value, uint64_t timeout_ns);   // 1 when done; 0 on timeout or a value never submitted
+ uint64_t vk_sync_fence_done(void);         // highest done value
+ uint64_t vk_sync_issued(void);             // newest submitted value (the one being recorded is this + 1)
+-void vk_sync_finish(void);                 // every submitted value done
++void ac_vk_sync_finish(void);                 // every submitted value done
+ void vk_sync_shutdown(void);               // finish, stop the completion thread, free the command buffers
+ // The op-stream replay (vk_exec.c): records the command handles of one submission into cb, which the caller has
+ // begun and ends. fence is the value this submission will signal. Returns the number of commands recorded into the
+diff --git a/runtime/vk_backend.c b/runtime/vk_backend.c
+index 67b57a1..0dd26db 100644
+--- a/runtime/vk_backend.c
++++ b/runtime/vk_backend.c
+@@ -529,7 +529,7 @@ static uint64_t vk_be_submit(const uint64_t *handles, int n) {
+     }
+     return replay_enqueue(&it);
+ }
+-static void vk_be_finish(void) { vk_sync_start(); replay_drain(DR_FINISH); vk_present_drain(); vk_sync_finish(); }
++static void vk_be_finish(void) { vk_sync_start(); replay_drain(DR_FINISH); vk_present_drain(); ac_vk_sync_finish(); }
+ static int replay_check(void) {
+     static int on = -1;
+     if (on < 0) {
+diff --git a/runtime/vk_dump.c b/runtime/vk_dump.c
+index 71a554f..3cae2b5 100644
+--- a/runtime/vk_dump.c
++++ b/runtime/vk_dump.c
+@@ -1110,7 +1110,7 @@ void vk_dump_present(uint64_t frame) {
+     plat_mutex_lock(&rec_lock);
+     finished = 1;
+     plat_mutex_unlock(&rec_lock);
+-    vk_sync_finish();   // the frame's copies are converted and written
++    ac_vk_sync_finish();   // the frame's copies are converted and written
+     plat_mutex_lock(&img_lock);
+     fclose(images_f);
+     images_f = NULL;
+@@ -1120,7 +1120,7 @@ void vk_dump_present(uint64_t frame) {
+     fclose(passes_f);
+     passes_f = NULL;
+     if (++dump_idx < dump_n) {
+-        // The next consecutive frame goes to its own subdir (vk_sync_finish above wrote this frame's copies).
++        // The next consecutive frame goes to its own subdir (ac_vk_sync_finish above wrote this frame's copies).
+         dump_frame++;
+         finished = 0, copied = 0, seq = 0, last_targets = 0, pass_skip = NULL;
+         dump_open();
+diff --git a/runtime/vk_lowlat.c b/runtime/vk_lowlat.c
+index f2d62d1..e22073b 100644
+--- a/runtime/vk_lowlat.c
++++ b/runtime/vk_lowlat.c
+@@ -578,7 +578,7 @@ int probe_latency(void) {
+         lowlat_present(i % 3, slots[i], period);
+         vk_lowlat_frame_gpu(ids[i], vk_sync_submit(NULL, 0));
+     }
+-    vk_sync_finish();
++    ac_vk_sync_finish();
+     double ahead = 0;
+     int missed = 0, n = 0;
+     for (int i = FROM; i < N; i++) {
+diff --git a/runtime/vk_sync.c b/runtime/vk_sync.c
+index bc098c0..f7910cb 100644
+--- a/runtime/vk_sync.c
++++ b/runtime/vk_sync.c
+@@ -515,7 +515,7 @@ uint64_t vk_sync_fence_done(void) { return __atomic_load_n(&done, __ATOMIC_ACQUI
+ 
+ uint64_t vk_sync_issued(void) { return __atomic_load_n(&issued, __ATOMIC_ACQUIRE); }
+ 
+-void vk_sync_finish(void) {
++void ac_vk_sync_finish(void) {
+     vk_sync_start();
+     vk_sync_fence_wait(__atomic_load_n(&issued, __ATOMIC_ACQUIRE), UINT64_MAX);
+     vk_upload_flush(1);
+@@ -524,7 +524,7 @@ void vk_sync_finish(void) {
+ void vk_sync_shutdown(void) {
+     plat_mutex_lock(&start_lock);
+     if (started) {
+-        vk_sync_finish();
++        ac_vk_sync_finish();
+         plat_mutex_lock(&st_lock);
+         stop = 1;
+         plat_cond_broadcast(&cv_work);

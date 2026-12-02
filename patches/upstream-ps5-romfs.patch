@@ -1,0 +1,31 @@
+diff --git a/runtime/romfs.c b/runtime/romfs.c
+index 09f892d..9e20602 100644
+--- a/runtime/romfs.c
++++ b/runtime/romfs.c
+@@ -117,10 +117,26 @@ static PlatFile *open_read(const char *path) { return plat_file_open(path); }
+ // MapViewOfFileEx cannot place the view there (ROMFS_BASE is not 64 KiB-aligned), hence the fault path.
+ static int romfs_read_fault(uint64_t addr) {
+     if (addr < ROMFS_BASE || addr >= ROMFS_BASE + ROMFS_SIZE) return 0;
++#ifdef AC_TARGET_PS5
++    // A host page can cover up to four guest pages. Fill the intersection
++    // with RomFS in one operation so sibling guest pages don't read zeros.
++    const uint64_t host_page = 0x4000;
++    uint64_t page = addr & ~(host_page - 1);
++    uint64_t start = page < ROMFS_BASE ? ROMFS_BASE : page;
++    uint64_t end = page + host_page;
++    if (end > ROMFS_BASE + ROMFS_SIZE) end = ROMFS_BASE + ROMFS_SIZE;
++    uint32_t n = (uint32_t)(end - start);
++    uint8_t stage[0x4000];
++    if (read_at(image, stage, n, start - ROMFS_BASE) != n) return 0;
++    if (!plat_mem_commit(start, (n + 0xfffu) & ~0xfffu)) return 0;
++    memcpy((void *)start, stage, n);
++    return 1;
++#else
+     uint64_t page = addr & ~0xfffull, off = page - ROMFS_BASE;
+     uint32_t n = (uint32_t)((ROMFS_SIZE - off < 0x1000) ? ROMFS_SIZE - off : 0x1000);
+     if (!plat_mem_commit(page, 0x1000)) return 0;
+     return read_at(image, (void *)page, n, off) == n;
++#endif
+ }
+ 
+ static Identity identity_of(PlatFile *f) {

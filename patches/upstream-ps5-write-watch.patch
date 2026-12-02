@@ -1,0 +1,43 @@
+diff --git a/runtime/vk_memory.c b/runtime/vk_memory.c
+index 4b14de0..ea07a76 100644
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -777,6 +777,11 @@ static void stamp_gpu_range(uint64_t lo, uint64_t hi, uint32_t g) {
+ // becomes needed between two queries is reported written by the next one.
+ // AC_WATCH_USED=0 watches every page of the queried ranges, as before.
+ int vk_need_on;
++#if defined(AC_TARGET_PS5)
++#define WATCH_PAGE_MASK 0x3fffull
++#else
++#define WATCH_PAGE_MASK 0xfffull
++#endif
+ static uint64_t *need_chunk[GEN_CHUNKS];                   // a bit per page; set and cleared under gen_lock, read without
+ static uint16_t reg_need[RT_ADDRESS_LIMIT >> REG_SHIFT];   // gen_lock: needed pages of the 2 MiB region
+ static uint32_t reg_arm[RT_ADDRESS_LIMIT >> REG_SHIFT];    // gen_lock: ww_ep of the region's last full reset (freeze_pass)
+@@ -806,6 +811,8 @@ static int need_all(uint64_t lo, uint64_t hi) {
+ 
+ // gen_lock held exclusively: the pages of [lo, hi) (page aligned) become needed; the new ones are stamped as written.
+ static void need_mark(uint64_t lo, uint64_t hi) {
++    lo &= ~WATCH_PAGE_MASK;
++    hi = (hi + WATCH_PAGE_MASK) & ~WATCH_PAGE_MASK;
+     uint32_t g = 0;
+     if (hi > RT_ADDRESS_LIMIT) hi = RT_ADDRESS_LIMIT;
+     for (uint64_t a = lo; a < hi; a += 1ull << GEN_PAGE_SHIFT) {
+@@ -827,7 +834,7 @@ static void need_mark(uint64_t lo, uint64_t hi) {
+ // The pages of [addr, addr+size) become needed. The test takes no lock: a bind of a range needed already, every bind
+ // but the first, costs a few loads.
+ static void need_range(uint64_t addr, uint64_t size) {
+-    uint64_t lo = addr & ~0xfffull, hi = (addr + size + 0xfff) & ~0xfffull;
++    uint64_t lo = addr & ~WATCH_PAGE_MASK, hi = (addr + size + WATCH_PAGE_MASK) & ~WATCH_PAGE_MASK;
+     if (!size || lo >= RT_ADDRESS_LIMIT) return;
+     if (hi > RT_ADDRESS_LIMIT) hi = RT_ADDRESS_LIMIT;
+     if (need_all(lo, hi)) return;
+@@ -857,6 +864,8 @@ static void need_pool_gone(uint64_t addr, uint64_t size) {
+ // gen_lock held exclusively. Stamps the pages of [lo, hi) written since their last reset with g and resets them; with
+ // vk_need_on, the needed ones only. 0: the range is not write-watched.
+ static int ww_scan(uint64_t lo, uint64_t hi, uint32_t g) {
++    lo &= ~WATCH_PAGE_MASK;
++    hi = (hi + WATCH_PAGE_MASK) & ~WATCH_PAGE_MASK;
+     const uint64_t max = sizeof gen_pages / sizeof *gen_pages;
+     if (!vk_need_on) {
+         for (;;) {

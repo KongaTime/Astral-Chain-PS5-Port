@@ -1,0 +1,32 @@
+diff --git a/runtime/kernel.c b/runtime/kernel.c
+index 31cd92b..0f5eeb7 100644
+--- a/runtime/kernel.c
++++ b/runtime/kernel.c
+@@ -419,7 +419,11 @@ static void ap_init(void) {
+     if (g_ap >= 0) return;
+     const char *e = cfg_value("AC_ASYNC_PREEMPT");
+     g_ap = strcmp(e, "0") != 0;
++#ifdef AC_TARGET_PS5
++    g_ap_int = 0;
++#else
+     g_ap_int = g_ap && strcmp(e, "2") != 0;
++#endif
+     if (g_ap) {
+         RtModule m[16];
+         int n = rt_linked_modules(m, 16);
+diff --git a/runtime/main.c b/runtime/main.c
+index 8c0fd75..8d7138b 100644
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -510,7 +510,11 @@ static void portable_paths(RtConfig *c) {
+     c->profile = portable_path(exe, "AC_PROFILE_DIR", "profile", NULL, pp_profile, sizeof pp_profile, c->profile);
+ }
+ 
++#ifdef AC_TARGET_PS5
++int ac_runtime_main(int argc, char **argv) {
++#else
+ int main(int argc, char **argv) {
++#endif
+     mem_init();   // first: claim the guest address space before anything else can land there; reads astralchain.ini
+     // A restart from the settings menu (gfx_present.c gfx_window_closed) starts this process while the one it replaces
+     // is still exiting: its log, RomFS and saves are free once it is gone.

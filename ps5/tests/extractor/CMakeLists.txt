@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.20)
+project(native_preparer_test C)
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../../vendor/hactool hactool)
+add_executable(native_preparer_test native_preparer_test.c ../../src/ps5_extract.c)
+target_include_directories(native_preparer_test PRIVATE ../../include)
+target_compile_options(native_preparer_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(native_preparer_test PRIVATE ac_ps5_extract)
+enable_testing()
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME preparation_failures COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_failures.py $<TARGET_FILE:native_preparer_test>)

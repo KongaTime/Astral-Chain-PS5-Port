@@ -1,0 +1,51 @@
+diff --git a/runtime/gfx_shader.c b/runtime/gfx_shader.c
+index 6658ad3..fadbb54 100644
+--- a/runtime/gfx_shader.c
++++ b/runtime/gfx_shader.c
+@@ -1267,16 +1267,16 @@ static void in_path(const uint8_t iid[32], char *p) {
+ }
+ 
+ // Stores the inputs of a translation unless they are stored already; the file appears whole (written, then renamed).
+-static void in_store(const uint8_t iid[32], int stage, const uint8_t *control, const uint8_t *code, const Req *r,
++static int in_store(const uint8_t iid[32], int stage, const uint8_t *control, const uint8_t *code, const Req *r,
+                      const GfxShaderAnswers *a) {
+     char p[PATH_CAP + 80], tmp[PATH_CAP + 120];
+     in_path(iid, p);
+-    if (pack_find(PACK_IN, iid) || file_exists(p)) return;
++    if (pack_find(PACK_IN, iid) || file_exists(p)) return 1;
+     GfxShaderAnswers zero = {0};
+     InHeader h = {IN_MAGIC, IN_VERSION, (uint32_t)stage, r->length, r->c1_len, sizeof(GfxShaderAnswers)};
+     size_t n = sizeof h + sizeof zero + CONTROL_SIZE + r->length + r->c1_len;
+     uint8_t *buf = malloc(n), *o = buf;
+-    if (!buf) return;
++    if (!buf) return 0;
+     memcpy(o, &h, sizeof h), o += sizeof h;
+     memcpy(o, a ? a : &zero, sizeof zero), o += sizeof zero;
+     memcpy(o, control, CONTROL_SIZE), o += CONTROL_SIZE;
+@@ -1284,8 +1284,9 @@ static void in_store(const uint8_t iid[32], int stage, const uint8_t *control, c
+     if (r->c1_len) memcpy(o, r->c1, r->c1_len);
+     snprintf(tmp, PATH_CAP + 120, "%s/in", cache_dir);
+     mkdir_p(tmp);
+-    plat_file_write_atomic(p, buf, n);
++    int saved = plat_file_write_atomic(p, buf, n);
+     free(buf);
++    return saved;
+ }
+ 
+ // Reads stored inputs into *in (free in->buf); 0 when absent or malformed.
+@@ -1324,6 +1325,15 @@ static const GfxShader *translate_one(const Req *r, int stage, const uint8_t *co
+     if (look && (s = mem_find(look))) return plat_inc64(&n_hits), s;
+     if (look && (s = disk_load(look, look_iid))) return plat_inc64(&n_hits), mem_insert(s);
+ 
++#if defined(AC_TARGET_PS5)
++    const uint8_t *input = r->final ? r->iid : r->key;
++    char captured[65];
++    key_hex(input, captured);
++    const int saved = in_store(input, stage, control, code, r, a);
++    return fail(saved ? "PS5 shader cache miss; input saved under in/" : "PS5 shader cache miss; input could not be saved",
++                captured);
++#endif
++
+     uint64_t skip = stage == GFX_STAGE_CS ? 0 : CODE_SKIP;
+     char hex[65], code_path[PATH_CAP + 80], spv_path[PATH_CAP + 80], res_path[PATH_CAP + 80];
+     key_hex(key, hex);

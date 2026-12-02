@@ -1,0 +1,13 @@
+diff --git a/runtime/simd.h b/runtime/simd.h
+index 394ed40..1b3f8b5 100644
+--- a/runtime/simd.h
++++ b/runtime/simd.h
+@@ -21,7 +21,7 @@ typedef __uint128_t u128;
+ // functions. preserve_most makes the helper save the caller-saved GPRs it clobbers, so a call site does not spill and
+ // reload its live values around the call. The helpers are static, so the convention never crosses a module boundary.
+ #if defined(__has_attribute)
+-#if __has_attribute(preserve_most)
++#if __has_attribute(preserve_most) && !defined(AC_TARGET_PS5)
+ #define SN static __attribute__((noinline, preserve_most))
+ #endif
+ #endif

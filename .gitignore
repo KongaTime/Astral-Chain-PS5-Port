@@ -1,0 +1,17 @@
+/upstream/
+/refs/
+/build*/
+/dist/
+
+__pycache__/
+
+# Local game inputs and generated native binaries.
+*.keys
+*.xci
+*.nsp
+*.nca
+*.elf
+*.a
+*.o
+/input/
+/profile/

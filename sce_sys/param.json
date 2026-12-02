@@ -1,0 +1,27 @@
+{
+  "applicationCategoryType": 0,
+  "applicationDrmType": "free",
+  "attribute": 0,
+  "attribute2": 0,
+  "attribute3": 0,
+  "conceptId": "999999",
+  "contentBadgeType": 0,
+  "contentId": "IV0000-PPSA99430_00-ASTRALCHAINPS500",
+  "contentVersion": "01.000.000",
+  "downloadDataSize": 0,
+  "localizedParameters": {
+    "defaultLanguage": "en-US",
+    "en-US": {
+      "titleName": "Astral Chain (PS5 Port)"
+    }
+  },
+  "masterVersion": "01.00",
+  "pubtools": {
+    "creationDate": "2026-11-30",
+    "toolVersion": "1.00.000"
+  },
+  "requiredSystemSoftwareVersion": "0x04000000",
+  "sdkVersion": "0x04000031",
+  "titleId": "PPSA99430",
+  "versionFileUri": ""
+}
