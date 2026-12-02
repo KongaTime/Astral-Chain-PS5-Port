@@ -105,6 +105,7 @@ if(PS5_BUILD AND PS5_GENERATED_DIR)
         "${UPSTREAM_DIR}/runtime/swkbd_sdl.c"
         "${UPSTREAM_DIR}/runtime/third_party/imgui/backends/imgui_impl_vulkan.cpp")
     target_include_directories(ac_ps5_runtime PRIVATE
+        ${CMAKE_SOURCE_DIR}/ps5/include
         "${UPSTREAM_DIR}/runtime"
         "${UPSTREAM_DIR}/runtime/third_party/imgui"
         "${PS5_GENERATED_DIR}" "${PS5_BUILD_HEADERS_DIR}"

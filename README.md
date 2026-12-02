@@ -80,16 +80,17 @@ is packaged with the launcher. Your saves are kept separately in `profile/`.
     prod.keys
 ```
 
-Use the base game XCI, the **1.0.1** update NSP and your own keys. The native
-extractor selects the Program NCAs, decrypts ExeFS and merges the updated RomFS.
-The native XCI/NSP reader and full release-hash checks have been exercised on
-PS5. The latest validation resumed partial output with a PC-assisted transfer
-to avoid slow console writes; a cold, uninterrupted console-only extraction
-still needs completion testing. Game code and the merged RomFS are checked
-against the supported 1.0.1 release before installation.
-The reader works directly from the original archives, avoiding a temporary copy
-of the Program NCAs. Allow about **10 GiB of free space**, in addition to your
-input files, for the prepared data. The original inputs are retained.
+Use the base game XCI, the **1.0.1** update NSP and your own keys. Prepare Game
+checks the game code and every byte of the merged RomFS against the supported
+release hashes. It saves the small ExeFS and an archive descriptor, then reads
+RomFS directly from your original archives during play.
+
+An isolated PS5 benchmark completed preparation in **79 seconds**, with the
+full release-hash check. This excludes uploading the files. Play has reached the opening movie with archive-backed loading; longer
+gameplay is still being tested. Allow **64 MiB of free space** beyond your uploaded files.
+**Keep `game.xci`, `update.nsp` and `prod.keys` in `input/` after preparation**;
+archive-backed play needs them. Changed or missing inputs require preparation
+again. Existing installations with a full `romfs.bin` remain supported.
 
 <p align="center">
   <img src="docs/images/prepare-game.png" alt="Prepare Game with its small progress bar" width="720">
@@ -143,11 +144,12 @@ preparation, and Exit have also been checked on hardware. The earlier
 trigger-related crash and the repeated texture-upload issue were fixed during
 bring-up.
 
-Original XCI/NSP reading and complete output verification have been tested on
-the console with a PC-assisted resume. For the fastest setup, use the already
-extracted layout above: the PS5 verifies and moves it without rewriting the
-complete RomFS. Interrupted native extraction can reuse matching output, but
-every retained byte is compared with a fresh decryption before installation.
+The archive-backed preparation path has completed a full, unassisted PS5
+verification in 79 seconds in an isolated benchmark directory. The earlier
+full-image extraction path was tested with a PC-assisted resume and remains
+available as a developer fallback. Archive-backed Play has reached the opening movie and passed 4,000 frames.
+Longer gameplay with this backend needs further hardware validation; the
+gameplay performance results above used a full extracted image.
 The complete campaign, every scene and 4K performance have not been verified.
 This is an active homebrew port, with more testing ahead.
 

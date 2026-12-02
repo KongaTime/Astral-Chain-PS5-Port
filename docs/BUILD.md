@@ -34,11 +34,11 @@ Before setup, the menu offers **Prepare Game** and **Exit**. Place your own file
 /data/homebrew/PPSA99430/input/prod.keys
 ```
 
-The preparer also accepts a previously extracted 1.0.1 dump at `input/exefs/{main,sdk,rtld,main.npdm}` and `input/romfs/romfs.bin`, without requiring keys again. This import path is tested against the full game data and on PS5. The original XCI/NSP reader and complete output verification were exercised on PS5 using a PC-assisted resume to avoid slow console writes. A fully cold, uninterrupted console-only extraction still needs completion testing.
+The preparer also accepts a previously extracted 1.0.1 dump at `input/exefs/{main,sdk,rtld,main.npdm}` and `input/romfs/romfs.bin`, without requiring keys again. This import path is tested against the full game data and on PS5. The default original-archive path has completed full console-only verification in an isolated PS5 benchmark in 79 seconds (excluding upload). Reopening plus 512 random reads matched the verified full image on PS5. Archive-backed Play has reached the opening movie and passed 4,000 frames; longer gameplay remains unverified. The older full-image extraction was validated with a PC-assisted resume.
 
 Preparation runs on a worker while the menu presents its small progress bar. The native reader selects the game's Program NCAs, reads the update ticket in memory, decrypts ExeFS, merges BKTR RomFS through the bundled hactool reader, and verifies exact release hashes. The fixed RomFS index is a packaged, hash-verified asset matching this compiled game build. Incorrect inputs do not replace installed files. A preparation marker prevents booting a partially published installation after interruption. Original XCI/NSP inputs and saves are retained. When importing an extracted dump on the same filesystem, all files are verified in place before moving them into `data/`; cross-filesystem imports copy through staging. An interrupted import resumes using the files still in `input/` and those already published under `data/`.
 
-Raw preparation reads the Program NCAs directly from the original XCI/NSP and needs about 10 GiB of free space, in addition to the original inputs. An extracted dump on the same filesystem needs 64 MiB of free space; a cross-filesystem import needs about 10 GiB. Temporary staged copies are cleaned after success or failure. The packaged shader seed belongs under `data/shaders`; shader translation remains a host build step.
+Raw preparation verifies the entire merged RomFS without writing a 10 GB image. It publishes `data/romfs/romfs.archive`, containing source file identities and the verified release hash, and needs 64 MiB of free space beyond the original inputs. Keep `input/game.xci`, `input/update.nsp` and `input/prod.keys` in place for gameplay. On opening, the reader rejects changed file identities. PS5 mount device numbers are excluded because application sandboxes report different numbers for the same `/data` files; inode, size and nanosecond modification/change timestamps are checked. Runtime reads use positional I/O and stack-local CTR state, with no allocation, mutex or shared cursor in the read-fault path. `AC_PS5_ARCHIVE_ROMFS=0` selects the older full-image extractor, which needs about 10 GiB free and supports verified resume. An extracted dump on the same filesystem needs 64 MiB of free space; a cross-filesystem import needs about 10 GiB. Temporary staged copies are cleaned after success or failure. The packaged shader seed belongs under `data/shaders`; shader translation remains a host build step.
 
 `ps5/tools/build_launcher_assets.py` uses Pillow to convert `ps5/assets/launcher-background.png` into the native BGRA asset and packages the upstream Roboto font. Set `PS5_ROMFS_INDEX` to the verified 1.0.1 `romfs-index.bin` when building a fresh title folder; by default the build uses `dist/PPSA99430/data/romfs/romfs-index.bin`. Assets are installed under `dist/PPSA99430/assets/`.
 
@@ -59,7 +59,7 @@ The adapter uses upstream's configured window extent and prefers 60 Hz. It picks
 
 ## Startup and audio
 
-After Play, the launcher passes the runtime its supported ExeFS, RomFS and profile arguments. It requires `data/exefs/{main.npdm,main,sdk}` and `data/romfs/{romfs.bin,romfs-index.bin}` under the configured title path. Existing host-prepared data remains compatible. It reads the shader cache from `data/shaders` and uses the cache's `ac_xlate.id` when present.
+After Play, the launcher passes the runtime its supported ExeFS, RomFS and profile arguments. It requires `data/exefs/{main.npdm,main,sdk}` and `data/romfs/romfs-index.bin`, with either `romfs.bin` or a valid `romfs.archive` plus its original inputs under the configured title path. Existing host-prepared data remains compatible. It reads the shader cache from `data/shaders` and uses the cache's `ac_xlate.id` when present.
 
 Compile the patched runtime with `AC_TARGET_PS5=1`. Its existing virtual-core scheduler uses cooperative checkpoints for this target. Select `ps5_audio_out.c` in place of the desktop audio backends. The PS5 audio adapter submits stereo at 48 kHz, folds a requested 5.1 mix through the upstream fill callback, and keeps audio time advancing when the device is unavailable.
 
@@ -125,3 +125,11 @@ build-preparer-tests/native_preparer_test /path/to/test-title-root
 ```
 
 `PS5_LAUNCHER_TEST_CONTROL=ON` enables one-shot `prepare`, `play`, and `exit` commands read from `.launcher-test-command` in the title root for hardware smoke testing. The normal build defaults to OFF and does not read this file.
+
+The optional real-input integration test compares archive-backed reads with a verified full image across four threads, including unaligned reads, signals that interrupt reads, and EOF:
+
+```sh
+build-preparer-tests/archive_read_test /path/to/test-title-root /path/to/verified/romfs.bin
+```
+
+`ps5/tests/extractor/archive_benchmark.c` is an isolated payload benchmark. It reads the installed title's original inputs and writes only to `/data/astral-preparation-benchmark`; it never replaces the installed title data or saves. Its extra random-read comparison requires an existing verified full image. This is not included in the shipping executable.

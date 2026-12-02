@@ -6,10 +6,12 @@
 #include "aes.h"
 #include "sha.h"
 #include "extkeys.h"
+#include "mbedtls/aes.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,12 +50,14 @@ typedef struct {
     unsigned char *buffer;
     aes_ctx_t *header_aes;
     sha_ctx_t *hash;
-    char base[1024], stage[1100];
+    char base[1024], input_base[1024], stage[1100];
     char *error;
     unsigned error_size;
     Ps5ExtractProgress progress;
     void *user;
     bool resuming, move_input[5], already_published[5];
+    bool archive_mode;
+    nca_section_ctx_t *romfs;
     jmp_buf jump;
 } Job;
 
@@ -119,7 +123,7 @@ static bool unhex(unsigned char *out, const char *value, size_t size) {
 
 static bool load_keys(Job *j) {
     char path[1200], line[2048], name[128], value[256];
-    snprintf(path, sizeof path, "%s/input/prod.keys", j->base);
+    snprintf(path, sizeof path, "%s/input/prod.keys", j->input_base);
     FILE *file = fopen(path, "r");
     if (!file) return fail(j, "MISSING input/prod.keys");
     bool header = false, valid = true;
@@ -232,7 +236,7 @@ static bool partition(Job *j, unsigned which, Range range, bool hfs, bool root, 
 
 static bool find_program(Job *j, unsigned which, Range *program) {
     char path[1200];
-    snprintf(path, sizeof path, "%s/input/%s", j->base, which ? "update.nsp" : "game.xci");
+    snprintf(path, sizeof path, "%s/input/%s", j->input_base, which ? "update.nsp" : "game.xci");
     j->input[which] = fopen(path, "rb");
     if (!j->input[which]) return fail(j, which ? "MISSING input/update.nsp (1.0.1)" : "MISSING input/game.xci");
     uint64_t size = file_size(j->input[which]);
@@ -255,7 +259,7 @@ static bool close_output(Job *j) {
 
 static bool open_program(Job *j, unsigned which, Range program) {
     char path[1200];
-    snprintf(path, sizeof path, "%s/input/%s", j->base, which ? "update.nsp" : "game.xci");
+    snprintf(path, sizeof path, "%s/input/%s", j->input_base, which ? "update.nsp" : "game.xci");
     j->program[which] = fopen(path, "rb");
     j->ncas[which].container_offset = program.offset;
     report(j, .01f, "READING GAME FILES");
@@ -336,7 +340,7 @@ static bool extract_range(Job *j, nca_section_ctx_t *section, uint64_t offset, u
     return true;
 }
 
-static bool extract_contents(Job *j) {
+static bool open_sections(Job *j, nca_section_ctx_t **exefs) {
     j->tools[1].settings = j->tools[0].settings;
     for (unsigned i = 0; i < 2; ++i) {
         j->ncas[i].file = j->program[i];
@@ -350,17 +354,24 @@ static bool extract_contents(Job *j) {
     j->tools[1].base_nca_ctx = &j->ncas[0];
     nca_process(&j->ncas[0]);
     nca_process(&j->ncas[1]);
-    nca_section_ctx_t *exefs = NULL, *romfs = NULL;
+    nca_section_ctx_t *romfs = NULL;
     for (unsigned i = 0; i < 4; ++i) {
         nca_section_ctx_t *s = &j->ncas[1].section_contexts[i];
         if (s->is_present && s->superblock_hash_validity == VALIDITY_VALID) {
-            if (s->type == PFS0 && s->pfs0_ctx.is_exefs) exefs = s;
+            if (s->type == PFS0 && s->pfs0_ctx.is_exefs) *exefs = s;
             if (s->type == BKTR) romfs = s;
         }
     }
-    if (!exefs || !romfs || romfs->bktr_ctx.header.header_size != 80 ||
+    if (!*exefs || !romfs || romfs->bktr_ctx.header.header_size != 80 ||
         romfs->bktr_ctx.ivfc_levels[5].data_size != ROMFS_SIZE)
         return fail(j, "COULD NOT READ UPDATED EXEFS AND ROMFS");
+    j->romfs = romfs;
+    return true;
+}
+
+static bool extract_contents(Job *j) {
+    nca_section_ctx_t *exefs = NULL;
+    if (!open_sections(j, &exefs)) return false;
     static const char *const names[] = {"main", "sdk", "rtld", "main.npdm"};
     static const char *const hashes[] = {
         "dc47cae835866379c597e1c507bf52ee0f865ec4412930dfdf1bbc20b6bb9c3b",
@@ -384,8 +395,140 @@ static bool extract_contents(Job *j) {
         }
         if (!found) return fail(j, "MISSING REQUIRED EXEFS MODULE");
     }
-    return extract_range(j, romfs, romfs->bktr_ctx.romfs_offset, ROMFS_SIZE,
+    if (j->archive_mode) return true;
+    return extract_range(j, j->romfs, j->romfs->bktr_ctx.romfs_offset, ROMFS_SIZE,
         "romfs/romfs.bin", ROMFS_HASH, .1f, .89f);
+}
+
+typedef struct { uint64_t device, inode, size, modified, changed; } SourceId;
+static bool same_source_ids(const SourceId *a, const SourceId *b, unsigned count) {
+    for (unsigned i = 0; i < count; ++i) {
+        /* PS5 assigns different device numbers to sandbox mounts of the same
+         * /data filesystem. Inodes, lengths and nanosecond timestamps remain
+         * stable; requiring the mount number would invalidate every relaunch. */
+#ifndef AC_TARGET_PS5
+        if (a[i].device != b[i].device) return false;
+#endif
+        if (a[i].inode != b[i].inode || a[i].size != b[i].size ||
+            a[i].modified != b[i].modified || a[i].changed != b[i].changed) return false;
+    }
+    return true;
+}
+typedef struct {
+    char magic[16];
+    SourceId sources[3];
+    unsigned char release[32], checksum[32];
+} ArchiveProof;
+
+struct Ps5Archive { Job *job; nca_section_ctx_t *base; };
+
+static bool source_id(FILE *file, SourceId *id) {
+    struct stat st;
+    if (!file || fstat(fileno(file), &st) || !S_ISREG(st.st_mode)) return false;
+    *id = (SourceId){st.st_dev, st.st_ino, st.st_size,
+        (uint64_t)st.st_mtim.tv_sec * UINT64_C(1000000000) + st.st_mtim.tv_nsec,
+        (uint64_t)st.st_ctim.tv_sec * UINT64_C(1000000000) + st.st_ctim.tv_nsec};
+    return true;
+}
+
+static bool source_ids(Job *j, SourceId ids[3]) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s/input/prod.keys", j->input_base);
+    FILE *keys = fopen(path, "rb");
+    bool ok = source_id(j->input[0], &ids[0]) && source_id(j->input[1], &ids[1]) && source_id(keys, &ids[2]);
+    if (keys) fclose(keys);
+    return ok;
+}
+
+/* These sections and their expanded AES keys remain immutable after opening.
+ * CTR only changes the stack-local counter/stream and writes the caller's
+ * buffer. No hactool mutable seek/decrypt API is used by the runtime. */
+static bool archive_physical(nca_section_ctx_t *s, void *buffer, size_t size,
+                             uint64_t offset, bool patch, uint32_t counter) {
+    if (offset > s->size || size > s->size - offset) return false;
+    uint64_t physical = s->offset + offset;
+    if (physical > s->container_size || size > s->container_size - physical) return false;
+    if (s->is_decrypted) return read_at(s->file, s->container_offset + physical, buffer, size);
+    if ((s->crypt_type != CRYPT_CTR && s->crypt_type != CRYPT_BKTR) || !s->aes) return false;
+    mbedtls_aes_context aes = *(mbedtls_aes_context *)s->aes->cipher_dec.cipher_ctx;
+    unsigned char nonce[16], stream[16] = {0};
+    memcpy(nonce, s->ctr, 16);
+    if (patch) for (unsigned i = 0; i < 4; ++i) nonce[7-i] = (unsigned char)(counter >> (8*i));
+    uint64_t block = physical >> 4;
+    for (unsigned i = 0; i < 8; ++i) nonce[15-i] = (unsigned char)(block >> (8*i));
+    size_t skip = physical & 15, nc = 0;
+    unsigned char leading[16];
+    if (skip) {
+        if (!read_at(s->file, s->container_offset + (physical & ~UINT64_C(15)), leading, 16) ||
+            mbedtls_aes_crypt_ctr(&aes, 16, &nc, nonce, stream, leading, leading)) return false;
+        size_t take = size < 16-skip ? size : 16-skip;
+        memcpy(buffer, leading + skip, take);
+        buffer = (char *)buffer + take; physical += take; size -= take;
+    }
+    return !size || (read_at(s->file, s->container_offset + physical, buffer, size) &&
+        !mbedtls_aes_crypt_ctr(&aes, size, &nc, nonce, stream, buffer, buffer));
+}
+
+int64_t ps5_archive_read(Ps5Archive *a, void *buffer, uint32_t size, uint64_t offset) {
+    if (!a || (!buffer && size)) return -1;
+    if (offset >= ROMFS_SIZE) return 0;
+    if (size > ROMFS_SIZE-offset) size = (uint32_t)(ROMFS_SIZE-offset);
+    nca_section_ctx_t *s = a->job->romfs;
+    uint64_t virt = s->bktr_ctx.romfs_offset + offset;
+    uint32_t done = 0;
+    while (done < size) {
+        bktr_relocation_entry_t *rel = bktr_get_relocation(s->bktr_ctx.relocation_block, virt);
+        uint64_t end = (rel+1)->virt_offset;
+        if (virt < rel->virt_offset || virt >= end) return -1;
+        uint64_t physical = virt-rel->virt_offset+rel->phys_offset;
+        uint64_t count = size-done < end-virt ? size-done : end-virt;
+        uint32_t counter = 0;
+        if (rel->is_patch) {
+            bktr_subsection_entry_t *sub = bktr_get_subsection(s->bktr_ctx.subsection_block, physical);
+            if (physical < sub->offset || physical >= (sub+1)->offset) return -1;
+            if (count > (sub+1)->offset-physical) count = (sub+1)->offset-physical;
+            counter = sub->ctr_val;
+        }
+        if (!archive_physical(rel->is_patch ? s : a->base, (char *)buffer+done,
+                              (size_t)count, physical, rel->is_patch, counter)) return -1;
+        done += (uint32_t)count; virt += count;
+    }
+    return done;
+}
+
+static bool init_archive(Ps5Archive *a, Job *j) {
+    a->job = j; a->base = NULL;
+    for (unsigned i = 0; i < 4; ++i) {
+        nca_section_ctx_t *s = &j->ncas[0].section_contexts[i];
+        if (s->is_present && s->type == ROMFS) a->base = s;
+    }
+    return a->base && (a->base->is_decrypted || a->base->crypt_type == CRYPT_CTR) &&
+        j->romfs->bktr_ctx.relocation_block && j->romfs->bktr_ctx.subsection_block;
+}
+
+static bool verify_archive(Job *j, const SourceId before[3]) {
+    Ps5Archive a;
+    if (!init_archive(&a, j)) return fail(j, "UNSUPPORTED ARCHIVE ROMFS ENCRYPTION");
+    j->hash = new_sha_ctx(HASH_TYPE_SHA256, 0);
+    for (uint64_t offset = 0; offset < ROMFS_SIZE;) {
+        uint32_t count = ROMFS_SIZE-offset > BLOCK ? BLOCK : (uint32_t)(ROMFS_SIZE-offset);
+        if (ps5_archive_read(&a, j->buffer, count, offset) != count) return fail(j, "COULD NOT READ ARCHIVE ROMFS");
+        sha_update(j->hash, j->buffer, count);
+        offset += count;
+        report(j, .1f + .89f*(float)((double)offset/ROMFS_SIZE), "VERIFYING GAME ARCHIVES");
+    }
+    ArchiveProof proof = {0};
+    memcpy(proof.magic, "AC-ARCHIVE-1", sizeof "AC-ARCHIVE-1");
+    unsigned char expected[32]; unhex(expected, ROMFS_HASH, 32);
+    sha_get_hash(j->hash, proof.release); free_sha_ctx(j->hash); j->hash = NULL;
+    if (memcmp(expected, proof.release, 32)) return fail(j, "GAME HASH MISMATCH - EXPECTED ASTRAL CHAIN 1.0.1");
+    if (!source_ids(j, proof.sources) || !same_source_ids(before, proof.sources, 3))
+        return fail(j, "INPUT FILES CHANGED DURING PREPARATION - RETRY");
+    sha256_hash_buffer(proof.checksum, &proof, offsetof(ArchiveProof, checksum));
+    char path[1200]; snprintf(path, sizeof path, "%s/romfs/romfs.archive", j->stage);
+    j->output = fopen(path, "wb");
+    if (!j->output || !write_all(j->output, &proof, sizeof proof)) return fail(j, "COULD NOT WRITE ARCHIVE PROOF");
+    return close_output(j);
 }
 
 static bool copy_index(Job *j) {
@@ -407,7 +550,7 @@ static bool copy_index(Job *j) {
 
 static void clean_stage(Job *j) {
     static const char *const files[] = {"base.nca", "update.nca", "exefs/main", "exefs/sdk",
-        "exefs/rtld", "exefs/main.npdm", "romfs/romfs.bin", "romfs/romfs-index.bin"};
+        "exefs/rtld", "exefs/main.npdm", "romfs/romfs.bin", "romfs/romfs.archive", "romfs/romfs-index.bin"};
     for (unsigned i = 0; i < sizeof files / sizeof files[0]; ++i) {
         char path[1200]; snprintf(path, sizeof path, "%s/data/.prepare/%s", j->base, files[i]);
         unlink(path);
@@ -514,14 +657,18 @@ static bool run(Job *j) {
         fclose(marker);
     }
     prepared |= j->resuming;
+    const char *archive_mode = getenv("AC_PS5_ARCHIVE_ROMFS");
+    j->archive_mode = !prepared && (!archive_mode || strcmp(archive_mode, "0"));
     Range programs[2] = {{0}};
     if (!prepared && (!load_keys(j) || !find_program(j, 0, &programs[0]) || !find_program(j, 1, &programs[1]))) return false;
+    SourceId before[3] = {{0}};
+    if (j->archive_mode && !source_ids(j, before)) return fail(j, "COULD NOT IDENTIFY INPUT FILES");
     uint64_t reusable = 0;
     snprintf(path, sizeof path, "%s/data/.prepare/romfs/romfs.bin", j->base);
     if (!prepared && stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
         st.st_size > 0 && (uint64_t)st.st_size <= ROMFS_SIZE) reusable = (uint64_t)st.st_size;
     struct statvfs space;
-    if (statvfs(j->base, &space) || (prepared ? 0 : ROMFS_SIZE - reusable) + BLOCK * 64 >
+    if (statvfs(j->base, &space) || (prepared || j->archive_mode ? 0 : ROMFS_SIZE - reusable) + BLOCK * 64 >
         (uint64_t)space.f_bavail * space.f_frsize) return fail(j, "NOT ENOUGH FREE SPACE TO PREPARE GAME");
     snprintf(j->stage, sizeof j->stage, "%s/data/.prepare", j->base);
     snprintf(path, sizeof path, "%s/data", j->base); mkdir(path, 0777);
@@ -531,7 +678,7 @@ static bool run(Job *j) {
     if (prepared) {
         if (!import_prepared(j)) return false;
     } else if (!open_program(j, 0, programs[0]) || !open_program(j, 1, programs[1]) ||
-        !extract_contents(j) || !copy_index(j)) return false;
+        !extract_contents(j) || (j->archive_mode && !verify_archive(j, before)) || !copy_index(j)) return false;
     /* All content is verified before publishing. A durable marker prevents
      * a power loss during these renames from exposing a partial installation. */
     snprintf(path, sizeof path, "%s/data/.preparing", j->base);
@@ -543,9 +690,10 @@ static bool run(Job *j) {
     snprintf(path, sizeof path, "%s/data/exefs", j->base); mkdir(path, 0777);
     snprintf(path, sizeof path, "%s/data/romfs", j->base); mkdir(path, 0777);
     for (unsigned i = 0; i < sizeof files / sizeof files[0]; ++i) {
+        const char *name = j->archive_mode && i == 4 ? "romfs/romfs.archive" : files[i];
         char source[1200];
-        snprintf(source, sizeof source, "%s/%s", j->stage, files[i]);
-        snprintf(path, sizeof path, "%s/data/%s", j->base, files[i]);
+        snprintf(source, sizeof source, "%s/%s", j->stage, name);
+        snprintf(path, sizeof path, "%s/data/%s", j->base, name);
         if (prepared && i < 5 && j->already_published[i]) continue;
         if (prepared && i < 5 && j->move_input[i])
             snprintf(source, sizeof source, "%s/input/%s", j->base, files[i]);
@@ -555,6 +703,12 @@ static bool run(Job *j) {
     snprintf(path, sizeof path, "%s/data/exefs", j->base); chmod(path, 0777);
     if (!sync_directory(path)) return fail(j, "COULD NOT SYNC EXEFS - RETRY");
     snprintf(path, sizeof path, "%s/data/romfs", j->base); chmod(path, 0777);
+    /* A full-image installation supersedes an older archive descriptor.
+     * Keep the full image when enabling archives, allowing a simple fallback. */
+    if (!j->archive_mode) {
+        char descriptor[1200]; snprintf(descriptor, sizeof descriptor, "%s/romfs.archive", path);
+        if (unlink(descriptor) && errno != ENOENT) return fail(j, "COULD NOT REMOVE OLD ARCHIVE PROOF");
+    }
     if (!sync_directory(path)) return fail(j, "COULD NOT SYNC ROMFS - RETRY");
     snprintf(path, sizeof path, "%s/data", j->base);
     if (!sync_directory(path)) return fail(j, "COULD NOT SYNC PREPARED DIRECTORIES - RETRY");
@@ -566,18 +720,8 @@ static bool run(Job *j) {
     return true;
 }
 
-bool ps5_extract_game(const char *base, Ps5ExtractProgress progress, void *user, char *error, unsigned error_size) {
-    if (!base || strlen(base) >= 1024 || !error || !error_size) return false;
-    Job *j = calloc(1, sizeof *j);
-    if (!j) { snprintf(error, error_size, "OUT OF MEMORY"); return false; }
-    strcpy(j->base, base);
-    j->progress = progress; j->user = user; j->error = error; j->error_size = error_size;
-    snprintf(error, error_size, "EXTRACTION FAILED - CHECK INPUT FILES");
-    j->buffer = malloc(BLOCK * 2);
-    bool ok = false;
-    extract_abort = &j->jump;
-    if (!setjmp(j->jump) && j->buffer) ok = run(j);
-    extract_abort = NULL;
+static void free_job(Job *j) {
+    if (!j) return;
     if (j->output) fclose(j->output);
     if (j->header_aes) free_aes_ctx(j->header_aes);
     if (j->hash) free_sha_ctx(j->hash);
@@ -586,9 +730,73 @@ bool ps5_extract_game(const char *base, Ps5ExtractProgress progress, void *user,
         if (j->program[i]) fclose(j->program[i]);
         if (j->input[i]) fclose(j->input[i]);
     }
-    clean_stage(j);
     free(j->tools[0].settings.known_titlekeys.titlekeys);
     free(j->buffer);
     memset(j, 0, sizeof *j); free(j);
+}
+
+Ps5Archive *ps5_archive_open_from(const char *base, const char *input_base, char *error, unsigned error_size) {
+    if (!base || strlen(base) >= 1024 || !input_base || strlen(input_base) >= 1024 || !error || !error_size) return NULL;
+    snprintf(error, error_size, "ARCHIVES CHANGED OR UNVERIFIED - PREPARE GAME AGAIN");
+    char path[1200]; snprintf(path, sizeof path, "%s/data/romfs/romfs.archive", base);
+    FILE *file = fopen(path, "rb");
+    ArchiveProof proof;
+    bool ok = file && file_size(file) == sizeof proof && read_at(file, 0, &proof, sizeof proof);
+    if (file) fclose(file);
+    unsigned char digest[32], expected[32];
+    if (!ok) return NULL;
+    sha256_hash_buffer(digest, &proof, offsetof(ArchiveProof, checksum));
+    unhex(expected, ROMFS_HASH, 32);
+    if (memcmp(proof.magic, "AC-ARCHIVE-1", sizeof "AC-ARCHIVE-1") ||
+        memcmp(digest, proof.checksum, 32) || memcmp(expected, proof.release, 32)) return NULL;
+    Job *j = calloc(1, sizeof *j);
+    Ps5Archive *a = calloc(1, sizeof *a);
+    if (!j || !a) { free(j); free(a); return NULL; }
+    strcpy(j->base, base); strcpy(j->input_base, input_base); j->error = error; j->error_size = error_size;
+    j->buffer = malloc(BLOCK * 2);
+    if (!j->buffer) { free_job(j); free(a); return NULL; }
+    extract_abort = &j->jump;
+    if (!setjmp(j->jump)) {
+        Range programs[2]; SourceId ids[3], opened;
+        nca_section_ctx_t *exefs = NULL;
+        ok = load_keys(j) && find_program(j, 0, &programs[0]) && find_program(j, 1, &programs[1]) &&
+            source_ids(j, ids) && same_source_ids(ids, proof.sources, 3) &&
+            open_program(j, 0, programs[0]) && open_program(j, 1, programs[1]);
+        for (unsigned i = 0; ok && i < 2; ++i)
+            ok = source_id(j->program[i], &opened) && same_source_ids(&opened, &ids[i], 1);
+        if (ok) ok = open_sections(j, &exefs) && init_archive(a, j) && source_ids(j, ids) &&
+            same_source_ids(ids, proof.sources, 3);
+    } else ok = false;
+    extract_abort = NULL;
+    if (!ok) { free_job(j); free(a); return NULL; }
+    return a;
+}
+
+Ps5Archive *ps5_archive_open(const char *base, char *error, unsigned error_size) {
+    return ps5_archive_open_from(base, base, error, error_size);
+}
+
+void ps5_archive_close(Ps5Archive *a) {
+    if (a) { free_job(a->job); free(a); }
+}
+
+bool ps5_extract_game_from(const char *base, const char *input_base, Ps5ExtractProgress progress, void *user, char *error, unsigned error_size) {
+    if (!base || strlen(base) >= 1024 || !input_base || strlen(input_base) >= 1024 || !error || !error_size) return false;
+    Job *j = calloc(1, sizeof *j);
+    if (!j) { snprintf(error, error_size, "OUT OF MEMORY"); return false; }
+    strcpy(j->base, base); strcpy(j->input_base, input_base);
+    j->progress = progress; j->user = user; j->error = error; j->error_size = error_size;
+    snprintf(error, error_size, "EXTRACTION FAILED - CHECK INPUT FILES");
+    j->buffer = malloc(BLOCK * 2);
+    bool ok = false;
+    extract_abort = &j->jump;
+    if (!setjmp(j->jump) && j->buffer) ok = run(j);
+    extract_abort = NULL;
+    clean_stage(j);
+    free_job(j);
     return ok;
+}
+
+bool ps5_extract_game(const char *base, Ps5ExtractProgress progress, void *user, char *error, unsigned error_size) {
+    return ps5_extract_game_from(base, base, progress, user, error, error_size);
 }

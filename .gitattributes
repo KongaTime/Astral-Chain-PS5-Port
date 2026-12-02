@@ -6,3 +6,5 @@
 CMakeLists.txt text eol=lf
 # Preserve the upstream formatting of imported third-party sources.
 ps5/vendor/hactool/** -whitespace
+
+*.patch text eol=lf

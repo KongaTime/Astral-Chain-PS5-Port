@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <time.h>
 
 static bool check_input(const char *path) {
     struct stat st;
@@ -24,13 +25,18 @@ bool ps5_preparer_is_ready(void) {
         AC_PS5_EXEFS_DIR "/main.npdm",
         AC_PS5_EXEFS_DIR "/main",
         AC_PS5_EXEFS_DIR "/sdk",
-        AC_PS5_ROMFS_DIR "/romfs.bin",
         AC_PS5_ROMFS_DIR "/romfs-index.bin",
     };
     bool ready = true;
     for (size_t i = 0; i < sizeof required_files / sizeof required_files[0]; ++i) {
         if (!check_input(required_files[i])) ready = false;
     }
+    if (ps5_path_exists(AC_PS5_ROMFS_DIR "/romfs.archive")) {
+        char message[256];
+        Ps5Archive *archive = ps5_archive_open(AC_PS5_BASE_DIR, message, sizeof message);
+        if (!archive) { ps5_log("[BOOT] %s", message); ready = false; }
+        ps5_archive_close(archive);
+    } else if (!check_input(AC_PS5_ROMFS_DIR "/romfs.bin")) ready = false;
     return ready;
 }
 
@@ -55,8 +61,12 @@ static void preparation_progress(float progress, const char *message, void *unus
 
 static void *prepare_thread(void *unused) {
     (void)unused;
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
     bool ok = ps5_extract_game(AC_PS5_BASE_DIR, preparation_progress, NULL, error, sizeof error);
+    clock_gettime(CLOCK_MONOTONIC, &end);
     ps5_log("[PREPARE] %s", ok ? "Complete; game hashes verified" : error);
+    ps5_log("[PREPARE] Elapsed %.3f seconds", end.tv_sec-start.tv_sec + (end.tv_nsec-start.tv_nsec)/1e9);
     atomic_store(&state, ok ? 2 : 3);
     return NULL;
 }
